@@ -16,6 +16,7 @@
 #define JOINT_TRAJECTORY_CONTROLLER__JOINT_TRAJECTORY_CONTROLLER_HPP_
 
 #include <atomic>
+#include <cstddef>
 #include <functional>  // for std::reference_wrapper
 #include <memory>
 #include <string>
@@ -98,8 +99,9 @@ protected:
   trajectory_msgs::msg::JointTrajectoryPoint blend_bridge_;
   // Tracks which controller joints are commanded by a new blended trajectory
   std::vector<bool> blend_commanded_;
-  // Number of points prepended during a blend (prefix + bridge); used to offset action feedback
-  size_t blend_prefix_size_ = 0;
+  // Points prepended during a blend (prefix + bridge) minus the elapsed ones discarded, so it can
+  // be negative; used to offset action feedback
+  std::ptrdiff_t blend_prefix_size_ = 0;
 
   // Degrees of freedom
   size_t dof_;
