@@ -306,6 +306,11 @@ controller_interface::return_type JointTrajectoryController::update(
     new_external_msg && current_trajectory_msg != new_external_msg &&
     (rt_has_pending_goal_ && !rt_active_goal_local_) == false)
   {
+    // whether it is blended or replaces, a trajectory that started in the past keeps its schedule
+    discarded_waypoints_ =
+      params_.allow_trajectory_replacement
+        ? discard_elapsed_waypoints(*new_external_msg, time, update_period_, scaling_factor_.load())
+        : 0;
     bool blended = false;
     if (
       params_.allow_trajectory_replacement && has_active_trajectory() &&
@@ -509,9 +514,12 @@ controller_interface::return_type JointTrajectoryController::update(
             feedback.actual = state_current_;
             feedback.desired = state_desired_;
             feedback.error = state_error_;
-            // report the index relative to the trajectory the client sent (a blend prepends points)
+            // report the index relative to the trajectory the client sent (a blend prepends points,
+            // elapsed ones were discarded)
             feedback.index = std::max(
-              0, static_cast<int32_t>(next_point_index) - static_cast<int32_t>(blend_prefix_size_));
+              0, static_cast<int32_t>(next_point_index) +
+                   static_cast<int32_t>(discarded_waypoints_) -
+                   static_cast<int32_t>(blend_prefix_size_));
           });
 
         // check abort
@@ -1856,31 +1864,13 @@ bool JointTrajectoryController::blend_with_active_trajectory(
     return false;
   }
 
-  // where the new trajectory's t=0 falls, which is before the cursor for a stamp in the past
   const rclcpp::Time new_start =
-    (stamp.nanoseconds() == 0) ? cursor : cursor + (stamp - time) * scaling_factor_.load();
-  const rclcpp::Time handoff = std::max(new_start, cursor);
-
-  // waypoints that are already due are discarded, the others keep their schedule
-  auto & new_points = trajectory_msg->points;
-  auto first_ahead = new_points.begin();
-  if (new_start < cursor)
-  {
-    first_ahead = std::find_if(
-      new_points.begin(), new_points.end(), [&](const JointTrajectoryPoint & point)
-      { return new_start + rclcpp::Duration(point.time_from_start) > cursor; });
-    if (first_ahead == new_points.end())
-    {
-      return false;  // it ended after it was accepted
-    }
-  }
-  const auto discarded = std::distance(new_points.begin(), first_ahead);
-  new_points.erase(new_points.begin(), first_ahead);
+    (stamp > time) ? cursor + (stamp - time) * scaling_factor_.load() : cursor;
 
   // sample the bridge anchor before the sweep below advances the trajectory's search cursor
   TrajectoryPointConstIter start_segment_itr, end_segment_itr;
   const bool have_bridge = current_trajectory_->sample(
-    handoff, interpolation_method_, blend_bridge_, start_segment_itr, end_segment_itr, false);
+    new_start, interpolation_method_, blend_bridge_, start_segment_itr, end_segment_itr, false);
 
   fill_omitted_joints_from_old(trajectory_msg, new_start);
   sort_to_local_joint_order(trajectory_msg);
@@ -1892,12 +1882,12 @@ bool JointTrajectoryController::blend_with_active_trajectory(
     point.time_from_start = new_start + rclcpp::Duration(point.time_from_start) - old_start;
   }
 
-  // prefix: old waypoints in (cursor, handoff)
+  // prefix: old waypoints in (cursor, new_start)
   std::vector<JointTrajectoryPoint> prefix;
   for (const auto & op : old_msg->points)
   {
     const rclcpp::Time t = old_start + rclcpp::Duration(op.time_from_start);
-    if (t > cursor && t < handoff)
+    if (t > cursor && t < new_start)
     {
       prefix.push_back(op);
     }
@@ -1905,7 +1895,7 @@ bool JointTrajectoryController::blend_with_active_trajectory(
   // bridge anchor: velocity-continuous entry into the new trajectory
   if (have_bridge)
   {
-    blend_bridge_.time_from_start = handoff - old_start;
+    blend_bridge_.time_from_start = new_start - old_start;
     // drop if not strictly before first new point (would break monotonic time)
     if (
       trajectory_msg->points.empty() ||
@@ -1943,8 +1933,7 @@ bool JointTrajectoryController::blend_with_active_trajectory(
   trajectory_msg->points.insert(trajectory_msg->points.begin(), prefix.begin(), prefix.end());
   trajectory_msg->points.insert(trajectory_msg->points.end(), suffix.begin(), suffix.end());
   trajectory_msg->joint_names = params_.joints;
-  // action feedback index offset
-  blend_prefix_size_ = static_cast<std::ptrdiff_t>(prefix.size()) - discarded;
+  blend_prefix_size_ = prefix.size();  // action feedback index offset
 
   // Re-anchor at the cursor so the first sample lands at the current state.
   // Anchoring at old_start would jump forward under speed scaling on install.
