@@ -2547,6 +2547,34 @@ TEST_F(TrajectoryControllerTest, blend_past_stamp_discards_elapsed_waypoints)
     traj_controller_->get_state_reference().positions[0], (t - start_time).seconds(), 0.03);
 }
 
+// An idle controller joins a late trajectory at the next waypoint, without a jump.
+TEST_F(TrajectoryControllerTest, past_stamp_while_idle_does_not_jump)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  SetUpAndActivateTrajectoryController(executor);
+  const rclcpp::Time start_time = traj_controller_->get_node()->now();
+  auto t = updateControllerAsync(rclcpp::Duration::from_seconds(0.05), start_time);
+  const double held = traj_controller_->get_state_reference().positions[0];
+
+  // 1 rad/s, starting 1 rad above the held position 0.45 s ago
+  std::vector<std::vector<double>> ramp;
+  for (int i = 1; i <= 10; ++i)
+  {
+    ramp.push_back(std::vector<double>(3, held + 1.0 + 0.1 * i));
+  }
+  const rclcpp::Time ramp_start = t - rclcpp::Duration::from_seconds(0.45);
+  publish(rclcpp::Duration::from_seconds(0.1), ramp, ramp_start);
+  traj_controller_->wait_for_trajectory(executor);
+
+  t = updateControllerAsync(rclcpp::Duration::from_seconds(0.0), t);
+  EXPECT_NEAR(traj_controller_->get_state_reference().positions[0], held, 0.01);
+
+  t = updateControllerAsync(rclcpp::Duration::from_seconds(0.2), t);
+  EXPECT_NEAR(
+    traj_controller_->get_state_reference().positions[0], held + 1.0 + (t - ramp_start).seconds(),
+    0.03);
+}
+
 TEST_P(TrajectoryControllerTestParameterized, test_jump_when_state_tracking_error_updated)
 {
   rclcpp::executors::SingleThreadedExecutor executor;
